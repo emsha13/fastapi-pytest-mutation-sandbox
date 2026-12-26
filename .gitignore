@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.env
+.pytest_cache/
+results/
+.idea/
+plan.json
+*.jsonl
+.coverage*
+!.coveragerc

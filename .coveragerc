@@ -1,0 +1,6 @@
+[run]
+source = app
+# Which test ran a line is asked of coverage's own tracer: the interpreter's monitoring cannot say.
+core = ctrace
+concurrency = thread, greenlet
+relative_files = True

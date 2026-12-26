@@ -1,0 +1,120 @@
+# Break the application one small change at a time and see whether a test notices.
+name: mutation
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: How many breaks to try; 0 for every one
+        default: '100'
+      seed:
+        description: Which sample
+        default: '1'
+      pieces:
+        description: How many machines
+        default: '4'
+
+concurrency:
+  group: mutation-${{ inputs.sample }}-${{ inputs.seed }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_FROZEN: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      pieces: ${{ steps.pieces.outputs.list }}
+    services: &postgres
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Install what uv.lock names
+        run: pip install uv && uv sync
+      - name: Which test runs which line
+        run: uv run python -m pytest -q -n auto --cov --cov-context=test --cov-report=
+      - name: Deal the breaks out
+        env:
+          SAMPLE: ${{ inputs.sample }}
+          SEED: ${{ inputs.seed }}
+          PIECES: ${{ inputs.pieces }}
+        run: uv run python -m mutation.plan .coverage plan.json --sample "$SAMPLE" --seed "$SEED" --pieces "$PIECES" | tee -a "$GITHUB_STEP_SUMMARY"
+      - id: pieces
+        env:
+          PIECES: ${{ inputs.pieces }}
+        run: echo "list=$(python -c 'import json, os; print(json.dumps(list(range(int(os.environ["PIECES"])))))')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: plan.json
+
+  piece:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        piece: ${{ fromJSON(needs.plan.outputs.pieces) }}
+    services: *postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Install what uv.lock names
+        run: pip install uv && uv sync
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+      - name: Break and try
+        run: uv run python -m mutation.try_piece plan.json ${{ matrix.piece }} results-${{ matrix.piece }}.jsonl --minutes 320
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.piece }}
+          path: results-${{ matrix.piece }}.jsonl
+
+  report:
+    needs: [plan, piece]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: pip install coverage
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Put the results together
+        run: python -m mutation.report artifacts/plan/plan.json all.jsonl artifacts/results-*/*.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: all
+          path: all.jsonl
